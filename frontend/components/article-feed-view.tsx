@@ -57,6 +57,28 @@ function readFeedPosition(): FeedPosition | null {
   }
 }
 
+// Persistent (localStorage) so a signed-out visitor sees the tour on their
+// first visit only. Signed-in users get it from the /welcome redirect instead.
+const TOUR_SEEN_KEY = "tour-seen";
+
+function hasSeenTour(): boolean {
+  try {
+    return localStorage.getItem(TOUR_SEEN_KEY) === "1";
+  } catch {
+    // Storage unavailable: we can't remember dismissal, so don't show the
+    // tour at all rather than show it on every single load.
+    return true;
+  }
+}
+
+function markTourSeen() {
+  try {
+    localStorage.setItem(TOUR_SEEN_KEY, "1");
+  } catch {
+    // Nothing to do — worst case the tour shows again next visit.
+  }
+}
+
 function saveFeedPosition(position: FeedPosition) {
   try {
     sessionStorage.setItem(FEED_POSITION_KEY, JSON.stringify(position));
@@ -71,6 +93,7 @@ export interface ArticleFeedViewProps {
   initialCategory: string;
   personalAccent: string;
   showTour?: boolean;
+  isSignedIn?: boolean;
 }
 
 export function ArticleFeedView({
@@ -78,6 +101,7 @@ export function ArticleFeedView({
   initialCategory,
   personalAccent,
   showTour = false,
+  isSignedIn = false,
 }: ArticleFeedViewProps) {
   const [selectedCategory, setSelectedCategory] = useState(initialCategory);
   const [tourActive, setTourActive] = useState(showTour);
@@ -100,6 +124,14 @@ export function ArticleFeedView({
   // back. Read in an effect, not a useState initializer, since sessionStorage
   // doesn't exist during the server render and would cause a hydration
   // mismatch. Skipped during the welcome tour, which should start at the top.
+  // First-visit tour for signed-out visitors (e.g. someone opening a shared
+  // link). Checked in an effect for the same hydration reason as below.
+  useEffect(() => {
+    if (showTour || isSignedIn || hasSeenTour()) return;
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    setTourActive(true);
+  }, [showTour, isSignedIn]);
+
   useEffect(() => {
     if (showTour) return;
     const saved = readFeedPosition();
@@ -181,7 +213,14 @@ export function ArticleFeedView({
           both of those have a transform/backdrop-filter ancestor, which
           would break this tour's own position:fixed spotlight overlay the
           same way it broke the dropdown backdrops earlier. */}
-      {tourActive && <WelcomeTour onFinish={() => setTourActive(false)} />}
+      {tourActive && (
+        <WelcomeTour
+          onFinish={() => {
+            markTourSeen();
+            setTourActive(false);
+          }}
+        />
+      )}
     </div>
   );
 }

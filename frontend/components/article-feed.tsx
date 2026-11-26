@@ -31,6 +31,7 @@ export async function ArticleFeed({ showTour = false }: ArticleFeedProps) {
       initialCategory={favoriteCategory}
       personalAccent={personalColor}
       showTour={showTour}
+      isSignedIn={Boolean(session)}
     />
   );
 }
