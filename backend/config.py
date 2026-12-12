@@ -20,6 +20,12 @@ class Settings(BaseSettings):
     # bounds spend. Cached translations are always served, cap or not.
     max_in_terms_generations_per_day: int = 200
 
+    # A new card whose headline + summary is within this cosine distance of
+    # one from the last few days (same category) is a duplicate and isn't
+    # saved. Picked on 2026-12 prod data: every pair under 0.05 was the same
+    # story; unrelated stories began around 0.052.
+    duplicate_max_distance: float = 0.05
+
     # Optional USD rates for cost estimates in the logs. Leave unset and
     # usage is still logged (calls, tokens, time), just without a $ figure.
     llm_input_usd_per_mtok: float | None = None

@@ -8,7 +8,10 @@ back afterward, so nothing here touches real data.
 
 from datetime import datetime, timedelta
 
-from repository import article_exists, count_in_terms_since, find_similar_articles, get_article, save_article, save_in_terms
+from repository import (
+    article_exists, count_in_terms_since, find_duplicate_article, find_similar_articles,
+    get_article, save_article, save_in_terms,
+)
 from schemas.outputs import FinalStory, InTermsResult, StoryDynamics
 from schemas.rss import RSSResult
 
@@ -187,6 +190,38 @@ async def test_find_similar_articles_can_exclude_sensitive(db_session):
     assert ids["ok"] in result_ids
     assert ids["sensitive"] not in result_ids
     assert ids["unclassified"] not in result_ids
+
+
+async def test_find_duplicate_article_matches_only_close_recent_same_category(db_session):
+    # A unit vector on one axis: nothing real in the dev DB sits near it.
+    card = [0.0] * 768
+    card[7] = 1.0
+    opposite = [-x for x in card]
+
+    async def save(url, category, content_embedding):
+        return await save_article(
+            db=db_session,
+            article=make_article(url, category=category),
+            story=make_story(),
+            dynamics=StoryDynamics(situation=["crisis"]),
+            embedding=[0.1] * 768,
+            content_embedding=content_embedding,
+        )
+
+    same = await save("https://example.com/dup-same", "US Politics", card)
+    await save("https://example.com/dup-other-category", "NBA", card)
+    await save("https://example.com/dup-opposite", "US Politics", opposite)
+
+    found = await find_duplicate_article(db_session, "US Politics", card, max_distance=0.05)
+    assert found is not None and found.id == same.id
+
+    # Same card, but no match in a category it wasn't saved under.
+    assert await find_duplicate_article(db_session, "Reality TV", card, max_distance=0.05) is None
+
+    # Older than the window: a story can come back as genuinely new news.
+    same.published_at = datetime.utcnow() - timedelta(days=10)
+    db_session.flush()
+    assert await find_duplicate_article(db_session, "US Politics", card, max_distance=0.05) is None
 
 
 async def test_find_similar_articles_days_back_widens_the_window(db_session):

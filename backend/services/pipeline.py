@@ -7,11 +7,11 @@ from config import get_settings
 from services.researcher import research_article, synthesize_search
 from services.editor import edit_story
 from services.rss import FeedUnavailableError, get_latest_articles, feeds, feed_name
-from services.dynamics import extract_dynamics, embed_dynamics
+from services.dynamics import extract_dynamics, embed_dynamics, embed_story
 from services.usage import track_usage
 from schemas.rss import RSSResult
 from database import SessionLocal
-from repository import save_article, article_exists
+from repository import save_article, article_exists, find_duplicate_article
 
 logger = logging.getLogger(__name__)
 
@@ -23,6 +23,7 @@ class FeedResult:
     skipped: int = 0
     failed: int = 0
     deferred: int = 0
+    duplicates: int = 0
     error: str | None = None
 
 async def run_ingestion() -> list[FeedResult]:
@@ -38,11 +39,12 @@ async def run_ingestion() -> list[FeedResult]:
     for result in results:
         log = logger.warning if result.error or result.failed else logger.info
         log(
-            "Feed %s: fetched=%d saved=%d skipped=%d deferred=%d failed=%d%s",
+            "Feed %s: fetched=%d saved=%d skipped=%d duplicates=%d deferred=%d failed=%d%s",
             result.feed,
             result.fetched,
             result.saved,
             result.skipped,
+            result.duplicates,
             result.deferred,
             result.failed,
             f" error={result.error}" if result.error else "",
@@ -79,7 +81,7 @@ async def ingest_feed(db: Session, feed) -> FeedResult:
     for article in articles:
         # Count attempts, not just successes, so a run of failures or
         # deferrals can't blow through the cost cap either.
-        if result.saved + result.failed + result.deferred >= limit:
+        if result.saved + result.failed + result.deferred + result.duplicates >= limit:
             logger.info("Feed %s hit the cap of %d new articles this run", result.feed, limit)
             break
         try:
@@ -89,9 +91,26 @@ async def ingest_feed(db: Session, feed) -> FeedResult:
 
             with track_usage() as usage:
                 story = await process_article(article)
-                dynamics = await extract_dynamics(story)
-                embedding = await embed_dynamics(dynamics)
-                await save_article(db=db, article=article, story=story, dynamics=dynamics, embedding=embedding)
+
+                # Same story, different URL (e.g. a news report and a "what we
+                # know" explainer). Only the written card shows that, so this
+                # runs after research — but before the dynamics call.
+                content_embedding = await embed_story(story)
+                duplicate = await find_duplicate_article(
+                    db, article.category, content_embedding, settings.duplicate_max_distance,
+                )
+                if duplicate is None:
+                    dynamics = await extract_dynamics(story)
+                    embedding = await embed_dynamics(dynamics)
+                    await save_article(
+                        db=db, article=article, story=story, dynamics=dynamics,
+                        embedding=embedding, content_embedding=content_embedding,
+                    )
+
+            if duplicate is not None:
+                result.duplicates += 1
+                logger.info("Skipped %r: same story as article %d %r [%s]", article.title, duplicate.id, duplicate.title, usage.summary(pricing))
+                continue
 
             result.saved += 1
             logger.info("Saved %r [%s]", article.title, usage.summary(pricing))

@@ -62,7 +62,7 @@ async def execute_query(
 
     return response
 
-async def create_embedding(text: str) -> types.EmbedContentResponse:
+async def create_embedding(text: str, label: str = "embed_dynamics") -> types.EmbedContentResponse:
     start = time.perf_counter()
     response = await get_client().aio.models.embed_content(
         model="gemini-embedding-2",
@@ -71,6 +71,6 @@ async def create_embedding(text: str) -> types.EmbedContentResponse:
             "output_dimensionality": 768,
         },
     )
-    record_call("embedding", "embed_dynamics", time.perf_counter() - start)
+    record_call("embedding", label, time.perf_counter() - start)
 
     return response

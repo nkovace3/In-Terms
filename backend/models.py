@@ -25,7 +25,12 @@ class Article(Base):
 
     dynamics: Mapped[dict] = mapped_column(JSON, nullable=True)
 
+    # Structure only (no names or topics), for In Terms' cross-category matching.
     embedding: Mapped[list[float]] = mapped_column(Vector(768), nullable=True)
+
+    # The card's headline + summary, for spotting the same story twice.
+    # `embedding` can't do that: unrelated stories often share a structure.
+    content_embedding: Mapped[list[float] | None] = mapped_column(Vector(768), nullable=True)
 
     # None = not classified yet; In Terms treats that as sensitive.
     sensitive: Mapped[bool | None] = mapped_column(Boolean, nullable=True)

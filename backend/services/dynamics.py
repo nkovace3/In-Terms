@@ -351,3 +351,12 @@ async def embed_dynamics(dynamics: StoryDynamics) -> list[float]:
     response = await create_embedding(text)
 
     return response.embeddings[0].values
+
+def story_embedding_text(headline: str, summary: str) -> str:
+    # Shared with the backfill script, so old and new rows embed the same text.
+    return f"{headline}\n\n{summary}"
+
+async def embed_story(story: FinalStory) -> list[float]:
+    """Embed what the card says (not its structure), for duplicate checks."""
+    response = await create_embedding(story_embedding_text(story.headline, story.summary), label="embed_story")
+    return response.embeddings[0].values

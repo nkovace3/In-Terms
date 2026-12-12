@@ -6,7 +6,14 @@ from models import Article, InTerms
 from schemas.rss import RSSResult
 from schemas.outputs import FinalStory, StoryDynamics, InTermsResult
 
-async def save_article(db: Session, article: RSSResult, story: FinalStory, dynamics: StoryDynamics, embedding: list[float]) -> Article:
+async def save_article(
+    db: Session,
+    article: RSSResult,
+    story: FinalStory,
+    dynamics: StoryDynamics,
+    embedding: list[float],
+    content_embedding: list[float] | None = None,
+) -> Article:
     db_article = Article(
         title=article.title,
         url=article.url,
@@ -18,6 +25,7 @@ async def save_article(db: Session, article: RSSResult, story: FinalStory, dynam
         category=article.category,
         dynamics=dynamics.model_dump(),
         embedding=embedding,
+        content_embedding=content_embedding,
         # getattr: the editor's output is model_construct'ed (unvalidated),
         # so a missing field must land as None (blocked), not crash.
         sensitive=getattr(story, "sensitive", None),
@@ -72,6 +80,28 @@ async def find_similar_articles(
         )
 
     return list(db.scalars(statement).all())
+
+async def find_duplicate_article(
+    db: Session,
+    category: str,
+    content_embedding: list[float],
+    max_distance: float,
+    days_back: int = 3,
+) -> Article | None:
+    """The closest recent article in this category that tells the same story, if any."""
+    time_cutoff = datetime.utcnow() - timedelta(days=days_back)
+    statement = (
+        select(Article)
+        .from_statement(text(
+            "SELECT * FROM articles WHERE content_embedding IS NOT NULL AND category = :category "
+            "AND published_at >= :time_cutoff "
+            "AND (content_embedding <=> CAST(:embedding AS vector)) <= :max_distance "
+            "ORDER BY content_embedding <=> CAST(:embedding AS vector) LIMIT 1"
+        ))
+        .params(embedding=content_embedding, category=category, time_cutoff=time_cutoff, max_distance=max_distance)
+    )
+
+    return db.scalars(statement).first()
 
 async def get_in_terms(db: Session, article_id: int, target_category: str) -> InTerms | None:
     statement = (

@@ -6,6 +6,7 @@ are swapped for fakes so each failure mode can be triggered on purpose.
 """
 
 from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
 
 import pytest
 from feedparser import FeedParserDict
@@ -126,9 +127,14 @@ def fake_pipeline(monkeypatch):
     """
     Replaces every external step of ingest_feed. Returns a dict of knobs:
     `articles` (what the feed returns), `existing` (URLs already saved),
-    `fail_urls` (URLs whose processing raises), and `saved` (what got saved).
+    `fail_urls` (URLs whose processing raises), `duplicate_urls` (URLs whose
+    card matches one already saved), `saved` (what got saved), and
+    `dynamics_calls` (URLs that reached the dynamics step).
     """
-    state = {"articles": [], "existing": set(), "fail_urls": set(), "thin_urls": set(), "saved": [], "cap": 10}
+    state = {
+        "articles": [], "existing": set(), "fail_urls": set(), "thin_urls": set(),
+        "duplicate_urls": set(), "saved": [], "dynamics_calls": [], "cap": 10,
+    }
 
     async def fake_get_latest_articles(feed):
         return state["articles"]
@@ -141,9 +147,19 @@ def fake_pipeline(monkeypatch):
             raise RuntimeError("LLM call failed")
         if article.url in state["thin_urls"]:
             raise pipeline.InsufficientResearch("on_topic=False")
-        return "story"
+        # The "story" carries its URL so the later fakes know which article it is.
+        return article.url
+
+    async def fake_embed_story(story):
+        return story
+
+    async def fake_find_duplicate_article(db, category, content_embedding, max_distance):
+        if content_embedding in state["duplicate_urls"]:
+            return SimpleNamespace(id=1, title="The same story, already saved")
+        return None
 
     async def fake_extract_dynamics(story):
+        state["dynamics_calls"].append(story)
         return "dynamics"
 
     async def fake_embed_dynamics(dynamics):
@@ -152,20 +168,26 @@ def fake_pipeline(monkeypatch):
     async def fake_save_article(db, article, **kwargs):
         state["saved"].append(article.url)
 
-    class FakeSettings:
-        max_new_articles_per_feed = state["cap"]
-
-        def pricing(self):
-            return None
-
     monkeypatch.setattr(pipeline, "get_latest_articles", fake_get_latest_articles)
     monkeypatch.setattr(pipeline, "article_exists", fake_article_exists)
     monkeypatch.setattr(pipeline, "process_article", fake_process_article)
+    monkeypatch.setattr(pipeline, "embed_story", fake_embed_story)
+    monkeypatch.setattr(pipeline, "find_duplicate_article", fake_find_duplicate_article)
     monkeypatch.setattr(pipeline, "extract_dynamics", fake_extract_dynamics)
     monkeypatch.setattr(pipeline, "embed_dynamics", fake_embed_dynamics)
     monkeypatch.setattr(pipeline, "save_article", fake_save_article)
-    monkeypatch.setattr(pipeline, "get_settings", lambda: FakeSettings())
+    monkeypatch.setattr(pipeline, "get_settings", lambda: FakeSettings(state["cap"]))
     return state
+
+
+class FakeSettings:
+    duplicate_max_distance = 0.05
+
+    def __init__(self, cap: int):
+        self.max_new_articles_per_feed = cap
+
+    def pricing(self):
+        return None
 
 
 async def test_one_failed_article_does_not_stop_the_rest(fake_pipeline):
@@ -192,13 +214,7 @@ async def test_existing_articles_are_skipped(fake_pipeline):
 
 
 async def test_cost_cap_limits_new_articles_per_feed(monkeypatch, fake_pipeline):
-    class CappedSettings:
-        max_new_articles_per_feed = 2
-
-        def pricing(self):
-            return None
-
-    monkeypatch.setattr(pipeline, "get_settings", lambda: CappedSettings())
+    monkeypatch.setattr(pipeline, "get_settings", lambda: FakeSettings(2))
     fake_pipeline["articles"] = [make_article(f"https://example.com/{i}") for i in range(5)]
     # Already-saved articles don't count toward the cap — they cost nothing.
     fake_pipeline["existing"] = {"https://example.com/0"}
@@ -224,13 +240,7 @@ async def test_article_without_research_is_deferred_not_saved(fake_pipeline):
 
 
 async def test_deferred_articles_count_toward_the_cap(monkeypatch, fake_pipeline):
-    class CappedSettings:
-        max_new_articles_per_feed = 2
-
-        def pricing(self):
-            return None
-
-    monkeypatch.setattr(pipeline, "get_settings", lambda: CappedSettings())
+    monkeypatch.setattr(pipeline, "get_settings", lambda: FakeSettings(2))
     fake_pipeline["articles"] = [make_article(f"https://example.com/{i}") for i in range(4)]
     fake_pipeline["thin_urls"] = {"https://example.com/0", "https://example.com/1"}
 
@@ -239,6 +249,32 @@ async def test_deferred_articles_count_toward_the_cap(monkeypatch, fake_pipeline
     # Research still cost money, so two deferrals use up the cap.
     assert fake_pipeline["saved"] == []
     assert result.deferred == 2
+
+
+async def test_same_story_under_a_new_url_is_skipped(fake_pipeline):
+    # Milwaukee, Dec 2026: NPR's news report and its "what we know" explainer
+    # had different URLs, so both became cards.
+    fake_pipeline["articles"] = [make_article("https://example.com/explainer"), make_article("https://example.com/other")]
+    fake_pipeline["duplicate_urls"] = {"https://example.com/explainer"}
+
+    result = await pipeline.ingest_feed(FakeSession(), FEED)
+
+    assert fake_pipeline["saved"] == ["https://example.com/other"]
+    assert (result.duplicates, result.saved, result.failed) == (1, 1, 0)
+    # The duplicate stops before the dynamics LLM call.
+    assert fake_pipeline["dynamics_calls"] == ["https://example.com/other"]
+
+
+async def test_duplicates_count_toward_the_cap(monkeypatch, fake_pipeline):
+    monkeypatch.setattr(pipeline, "get_settings", lambda: FakeSettings(2))
+    fake_pipeline["articles"] = [make_article(f"https://example.com/{i}") for i in range(3)]
+    fake_pipeline["duplicate_urls"] = {"https://example.com/0", "https://example.com/1"}
+
+    result = await pipeline.ingest_feed(FakeSession(), FEED)
+
+    # Research ran before the duplicate was spotted, so it still cost money.
+    assert fake_pipeline["saved"] == []
+    assert result.duplicates == 2
 
 
 # --- pipeline.process_article research gate ----------------------------------
